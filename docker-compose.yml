@@ -1,0 +1,12 @@
+services:
+  obsidian-graph:
+    build: .
+    container_name: obsidian-graph
+    restart: unless-stopped
+    volumes:
+      - ./public:/usr/share/nginx/html
+      - ./recordings:/recordings
+    ports:
+      - "8920:80"
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
