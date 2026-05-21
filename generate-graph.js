@@ -2,7 +2,10 @@
 /**
  * generate-graph.js
  * Reads Obsidian vault notes → extracts wikilinks → builds graph
- * → force simulation → renders animation frames → ffmpeg GIF + WebP
+ * → d3-force simulation → renders the settling animation → ffmpeg GIF + WebP
+ *
+ * Layout strategy mirrors the Obsidian Digital Garden graph (graphScript.njk):
+ * real d3-force with charge / link / collide / center / radial forces.
  */
 
 const fs = require('fs');
@@ -20,7 +23,9 @@ const W          = 1200;
 const H          = 700;
 const FPS        = 15;
 const FRAMES     = 120;   // 8 seconds
-const MAX_NODES  = 1200;  // cap for performance
+const TICKS_PER_FRAME = 3; // ~360 sim ticks total — settles well before the end
+const MAX_NODES  = 2400;  // effectively no cap — include all nodes
+const INCLUDE_ORPHANS = false; // drop notes with no links (they form a hard ring)
 
 // ── 1. Collect all .md files ─────────────────────────────────────────────────
 function collectNotes(dir) {
@@ -81,7 +86,7 @@ function buildGraph(parsed) {
   for (const note of parsed) {
     if (!nodeMap.has(note.name)) {
       nodeMap.set(note.name, nodes.length);
-      nodes.push({ ...note, degree: 0, x: 0, y: 0, vx: 0, vy: 0 });
+      nodes.push({ ...note, id: nodes.length, degree: 0 });
     }
   }
 
@@ -104,92 +109,58 @@ function buildGraph(parsed) {
   return { nodes, edges };
 }
 
-// ── 4. Force-directed simulation ──────────────────────────────────────────────
-function simulate(nodes, edges, iters = 250) {
-  const n = nodes.length;
-  const k = Math.sqrt((W * H) / n) * 1.3;
-
-  // Place nodes on a circle initially
-  for (let i = 0; i < n; i++) {
-    const a = (i / n) * Math.PI * 2;
-    const r = Math.min(W, H) * 0.35;
-    nodes[i].x  = Math.cos(a) * r + (Math.random() - 0.5) * 30;
-    nodes[i].y  = Math.sin(a) * r + (Math.random() - 0.5) * 30;
-    nodes[i].vx = 0;
-    nodes[i].vy = 0;
+// Keep only the nodes in `keepSet`, dropping dangling edges and re-indexing.
+function keepNodes(nodes, edges, keepSet) {
+  const remap = new Map();
+  const newNodes = [];
+  for (let i = 0; i < nodes.length; i++) {
+    if (keepSet.has(i)) { remap.set(i, newNodes.length); newNodes.push(nodes[i]); }
   }
-
-  const fxArr = new Float64Array(n);
-  const fyArr = new Float64Array(n);
-
-  for (let iter = 0; iter < iters; iter++) {
-    const alpha = Math.max(0.005, 1 - iter / iters);
-
-    fxArr.fill(0); fyArr.fill(0);
-
-    // Grid-based repulsion
-    const cellSz = k * 2.5;
-    const grid   = new Map();
-    for (let i = 0; i < n; i++) {
-      const cx = Math.floor(nodes[i].x / cellSz);
-      const cy = Math.floor(nodes[i].y / cellSz);
-      const key = `${cx},${cy}`;
-      if (!grid.has(key)) grid.set(key, []);
-      grid.get(key).push(i);
-    }
-
-    for (let i = 0; i < n; i++) {
-      const cx = Math.floor(nodes[i].x / cellSz);
-      const cy = Math.floor(nodes[i].y / cellSz);
-      for (let dx = -2; dx <= 2; dx++) {
-        for (let dy = -2; dy <= 2; dy++) {
-          const cell = grid.get(`${cx + dx},${cy + dy}`);
-          if (!cell) continue;
-          for (const j of cell) {
-            if (j <= i) continue;
-            const ddx  = nodes[i].x - nodes[j].x;
-            const ddy  = nodes[i].y - nodes[j].y;
-            const dist = Math.sqrt(ddx * ddx + ddy * ddy) + 0.1;
-            const f    = (k * k) / dist;
-            const fx   = (ddx / dist) * f;
-            const fy   = (ddy / dist) * f;
-            fxArr[i] += fx; fyArr[i] += fy;
-            fxArr[j] -= fx; fyArr[j] -= fy;
-          }
-        }
-      }
-    }
-
-    // Attraction along edges — stronger pull to create clusters
-    for (const [i, j] of edges) {
-      const ddx  = nodes[j].x - nodes[i].x;
-      const ddy  = nodes[j].y - nodes[i].y;
-      const dist = Math.sqrt(ddx * ddx + ddy * ddy) + 0.1;
-      const f    = (dist / k) * alpha * 0.6;
-      const fx   = (ddx / dist) * f * k;
-      const fy   = (ddy / dist) * f * k;
-      fxArr[i] += fx; fyArr[i] += fy;
-      fxArr[j] -= fx; fyArr[j] -= fy;
-    }
-
-    // Integrate
-    const step = alpha * 0.04;
-    for (let i = 0; i < n; i++) {
-      nodes[i].vx = (nodes[i].vx + fxArr[i] * step) * 0.7;
-      nodes[i].vy = (nodes[i].vy + fyArr[i] * step) * 0.7;
-      nodes[i].x += nodes[i].vx;
-      nodes[i].y += nodes[i].vy;
-      // Gentle centering
-      nodes[i].x *= 0.999;
-      nodes[i].y *= 0.999;
-    }
-
-    if (iter % 50 === 0) process.stdout.write(`  Simulation ${Math.round(iter / iters * 100)}%\r`);
-  }
-  console.log('  Simulation 100%   ');
+  const newEdges = edges
+    .filter(([i, j]) => keepSet.has(i) && keepSet.has(j))
+    .map(([i, j])    => [remap.get(i), remap.get(j)]);
+  newNodes.forEach((n, i) => { n.id = i; });
+  return { nodes: newNodes, edges: newEdges };
 }
 
-// ── 5. Node color by tags / name ──────────────────────────────────────────────
+// ── 4. d3-force simulation ────────────────────────────────────────────────────
+// Force recipe based on the Digital Garden site's full graph (graphScript.njk):
+// strong charge repulsion, fixed-distance links and collision (no overlap).
+// Unlike DG we use a weak forceX/forceY toward the centre instead of forceRadial
+// — radial pins orphan notes into a hard ring, whereas X/Y pulls them into a
+// loose halo around the connected core, like Obsidian's own graph view.
+async function runSimulation(nodes, edges) {
+  const d3 = await import('d3-force');
+
+  const links = edges.map(([i, j]) => ({ source: i, target: j }));
+
+  const sim = d3.forceSimulation(nodes)
+    .force('charge',  d3.forceManyBody().strength(-260))
+    .force('center',  d3.forceCenter(0, 0).strength(0.5))
+    .force('link',    d3.forceLink(links).distance(55))
+    .force('collide', d3.forceCollide(d => nodeRadius(d) + 4).iterations(3))
+    .force('x',       d3.forceX(0).strength(0.055))
+    .force('y',       d3.forceY(0).strength(0.055))
+    .stop();
+
+  // Capture a snapshot of every node's position per animation frame so the
+  // camera (scale/offset) can stay fixed while the layout settles.
+  const snapshots = [];
+  for (let f = 0; f < FRAMES; f++) {
+    snapshots.push(nodes.map(n => [n.x, n.y]));
+    sim.tick(TICKS_PER_FRAME);
+    if (f % 15 === 0) process.stdout.write(`  Simulating ${Math.round(f / FRAMES * 100)}%\r`);
+  }
+  console.log('  Simulating 100%   ');
+  return snapshots;
+}
+
+// ── 5. Node radius — sqrt(degree), like the Digital Garden graph ─────────────
+function nodeRadius(node) {
+  return 2 + Math.sqrt(node.degree || 0);
+}
+
+// ── 6. Node color by tags / name ──────────────────────────────────────────────
 function nodeColor(node) {
   for (const tag of (node.tags || [])) {
     if (tag.startsWith('GFN'))          return '#50fa7b'; // green
@@ -203,14 +174,14 @@ function nodeColor(node) {
   return '#c0c0c0';
 }
 
-// ── 6. Normalize positions to fit canvas ─────────────────────────────────────
-function normalizePositions(nodes) {
+// ── 7. Camera transform — fit the settled layout to the canvas ───────────────
+function computeTransform(finalSnapshot) {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  for (const n of nodes) {
-    if (n.x < minX) minX = n.x;
-    if (n.x > maxX) maxX = n.x;
-    if (n.y < minY) minY = n.y;
-    if (n.y > maxY) maxY = n.y;
+  for (const [x, y] of finalSnapshot) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
   }
   const pad    = 60;
   const rangeX = maxX - minX || 1;
@@ -218,14 +189,11 @@ function normalizePositions(nodes) {
   const scale  = Math.min((W - pad * 2) / rangeX, (H - pad * 2) / rangeY);
   const offX   = (W - rangeX * scale) / 2 - minX * scale;
   const offY   = (H - rangeY * scale) / 2 - minY * scale;
-  for (const n of nodes) {
-    n.x = n.x * scale + offX - W / 2;
-    n.y = n.y * scale + offY - H / 2;
-  }
+  return { scale, offX, offY };
 }
 
-// ── 7. Render one frame ───────────────────────────────────────────────────────
-async function renderFrame(nodes, edges, visibleSet, frameIdx) {
+// ── 8. Render one frame ───────────────────────────────────────────────────────
+async function renderFrame(snapshot, nodes, edges, transform, frameIdx) {
   const img = pureimage.make(W, H);
   const ctx = img.getContext('2d');
 
@@ -233,27 +201,25 @@ async function renderFrame(nodes, edges, visibleSet, frameIdx) {
   ctx.fillStyle = '#0d0d0d';
   ctx.fillRect(0, 0, W, H);
 
-  const cx = W / 2;
-  const cy = H / 2;
+  const { scale, offX, offY } = transform;
+  const px = i => snapshot[i][0] * scale + offX;
+  const py = i => snapshot[i][1] * scale + offY;
 
   // Edges — draw first (behind nodes)
-  ctx.strokeStyle = '#4a4a4a';
+  ctx.strokeStyle = '#3a3a3a';
   ctx.lineWidth   = 0.8;
   for (const [i, j] of edges) {
-    if (!visibleSet.has(i) || !visibleSet.has(j)) continue;
     ctx.beginPath();
-    ctx.moveTo(cx + nodes[i].x, cy + nodes[i].y);
-    ctx.lineTo(cx + nodes[j].x, cy + nodes[j].y);
+    ctx.moveTo(px(i), py(i));
+    ctx.lineTo(px(j), py(j));
     ctx.stroke();
   }
 
-  // Nodes — size by log(degree), minimum 3px so all are visible
-  for (const idx of visibleSet) {
-    const node = nodes[idx];
-    const r    = 3 + Math.log1p(node.degree) * 1.8;
-    ctx.fillStyle = nodeColor(node);
+  // Nodes — radius by sqrt(degree); leaf nodes small, hubs large
+  for (let i = 0; i < nodes.length; i++) {
+    ctx.fillStyle = nodeColor(nodes[i]);
     ctx.beginPath();
-    ctx.arc(cx + node.x, cy + node.y, r, 0, Math.PI * 2);
+    ctx.arc(px(i), py(i), nodeRadius(nodes[i]), 0, Math.PI * 2);
     ctx.fill();
   }
 
@@ -278,32 +244,25 @@ async function main() {
   let { nodes, edges } = buildGraph(parsed);
   console.log(`  ${nodes.length} nodes, ${edges.length} edges`);
 
-  // Limit to top MAX_NODES by degree
-  if (nodes.length > MAX_NODES) {
-    console.log(`  Keeping top ${MAX_NODES} nodes by connections...`);
-    const ranked  = [...Array(nodes.length).keys()].sort((a, b) => nodes[b].degree - nodes[a].degree);
-    const topSet  = new Set(ranked.slice(0, MAX_NODES));
-    const remap   = new Map();
-    const newNodes = [];
-    for (let i = 0; i < nodes.length; i++) {
-      if (topSet.has(i)) { remap.set(i, newNodes.length); newNodes.push(nodes[i]); }
-    }
-    nodes = newNodes;
-    edges = edges.filter(([i, j]) => topSet.has(i) && topSet.has(j))
-                 .map(([i, j])    => [remap.get(i), remap.get(j)]);
-    console.log(`  Reduced to ${nodes.length} nodes, ${edges.length} edges`);
+  // Drop orphan notes (no links) — they otherwise settle into a hard outer ring
+  if (!INCLUDE_ORPHANS) {
+    const connected = new Set();
+    nodes.forEach((n, i) => { if (n.degree > 0) connected.add(i); });
+    ({ nodes, edges } = keepNodes(nodes, edges, connected));
+    console.log(`  Dropped orphans → ${nodes.length} connected nodes`);
   }
 
-  console.log('Step 3/5  Running force simulation...');
-  simulate(nodes, edges);
-  normalizePositions(nodes);
+  // Limit to top MAX_NODES by degree
+  if (nodes.length > MAX_NODES) {
+    const ranked = [...Array(nodes.length).keys()].sort((a, b) => nodes[b].degree - nodes[a].degree);
+    const topSet = new Set(ranked.slice(0, MAX_NODES));
+    ({ nodes, edges } = keepNodes(nodes, edges, topSet));
+    console.log(`  Reduced to top ${nodes.length} nodes, ${edges.length} edges`);
+  }
 
-  // Sort nodes by creation date for reveal order
-  const order = [...nodes.keys()].sort((a, b) => {
-    const da = nodes[a].createdDate || '9999-99-99';
-    const db = nodes[b].createdDate || '9999-99-99';
-    return da.localeCompare(db);
-  });
+  console.log('Step 3/5  Running d3-force simulation...');
+  const snapshots = await runSimulation(nodes, edges);
+  const transform = computeTransform(snapshots[snapshots.length - 1]);
 
   console.log('Step 4/5  Rendering frames...');
   if (fs.existsSync(FRAMES_DIR)) fs.rmSync(FRAMES_DIR, { recursive: true });
@@ -311,10 +270,7 @@ async function main() {
   fs.mkdirSync(PUBLIC_DIR, { recursive: true });
 
   for (let f = 0; f < FRAMES; f++) {
-    const progress   = f / FRAMES;
-    const count      = Math.max(1, Math.round(progress * nodes.length));
-    const visibleSet = new Set(order.slice(0, count));
-    await renderFrame(nodes, edges, visibleSet, f);
+    await renderFrame(snapshots[f], nodes, edges, transform, f);
     if (f % 10 === 0) process.stdout.write(`  Frame ${f + 1}/${FRAMES}\r`);
   }
   console.log(`  Frame ${FRAMES}/${FRAMES}   `);
