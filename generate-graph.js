@@ -22,8 +22,8 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const W          = 1200;
 const H          = 700;
 const FPS        = 15;
-const FRAMES     = 120;   // 8 seconds
-const TICKS_PER_FRAME = 3; // ~360 sim ticks total — settles well before the end
+const FRAMES     = 170;   // ~11 seconds
+const TICKS_PER_FRAME = 1; // one sim step per frame — slow, smooth Obsidian-like settle
 const MAX_NODES  = 2400;  // effectively no cap — include all nodes
 const INCLUDE_ORPHANS = false; // drop notes with no links (they form a hard ring)
 
@@ -135,6 +135,7 @@ async function runSimulation(nodes, edges) {
   const links = edges.map(([i, j]) => ({ source: i, target: j }));
 
   const sim = d3.forceSimulation(nodes)
+    .velocityDecay(0.55) // extra friction — nodes glide into place instead of snapping
     .force('charge',  d3.forceManyBody().strength(-260))
     .force('center',  d3.forceCenter(0, 0).strength(0.5))
     .force('link',    d3.forceLink(links).distance(55))
