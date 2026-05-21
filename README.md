@@ -1,48 +1,85 @@
-# Obsidian Graph Animation
+# obsidian-graph-gif
 
-Self-hosted animated Obsidian graph view for embedding in GitHub READMEs.
+Generate an animated graph of your Obsidian vault — a force-directed *knowledge graph* like Obsidian's built-in Graph View — as a looping **GIF** and **WebP**, ready to embed in a GitHub README, digital garden, or portfolio.
 
-Served at: `https://obsidian.uinclis.de`
+No screen recording, no browser. A single Node.js script scans your vault, builds the link graph, runs a physics simulation, and renders the animation.
 
-## Quick Start
+<img src="https://obsidian.uinclis.de/graph.webp" alt="Obsidian graph animation" width="800">
 
-### 1. Record the graph animation
+## How it works
 
-- Open Obsidian → Graph View → click the **magic wand** icon (Display section) to start the timelapse
-- Record with **ScreenToGif** or **OBS** (save as MP4)
-- Place the recording in the `recordings/` folder
+1. Recursively scans an Obsidian vault for `.md` files
+2. Extracts `[[wikilinks]]` and frontmatter (`tags`, `created_date`) → builds a node/edge graph (notes = nodes, links = edges)
+3. Runs a [`d3-force`](https://github.com/d3/d3-force) simulation — charge, link, collide and centering forces
+4. Renders each simulation step to a PNG frame with [`pureimage`](https://github.com/joshmarinacci/node-pureimage), a pure-JS canvas (no native build dependencies)
+5. Encodes the frames into a looping GIF + WebP with `ffmpeg`
 
-### 2. Build & start the container
+Nodes are colored by tag and sized by how many connections they have. Orphan notes (no links) are dropped so the layout stays clean and organic.
+
+## Requirements
+
+- **Node.js** 18 or newer
+- **ffmpeg** installed on your system
+
+## Setup
+
+This folder is meant to live **inside your Obsidian vault** — the script scans its parent directory as the vault root:
+
+```
+YourVault/
+├── ...your notes...
+└── obsidian-graph-gif/      ← this repo
+    └── generate-graph.js
+```
+
+```bash
+npm install
+node generate-graph.js
+```
+
+The animation is written to `public/graph.gif` and `public/graph.webp`.
+
+### ffmpeg path
+
+The script reads ffmpeg from the `FFMPEG_PATH` environment variable, falling back to a hard-coded Windows path. Point it at your own install:
+
+```bash
+# macOS / Linux
+FFMPEG_PATH=/usr/bin/ffmpeg node generate-graph.js
+
+# Windows (PowerShell)
+$env:FFMPEG_PATH="C:\path\to\ffmpeg.exe"; node generate-graph.js
+```
+
+## Configuration
+
+Tweak the constants at the top of [`generate-graph.js`](generate-graph.js):
+
+| Constant          | Default     | Description                                        |
+|-------------------|-------------|----------------------------------------------------|
+| `W` × `H`         | 1200 × 700  | Canvas size in pixels                              |
+| `FPS`             | 15          | Frames per second                                  |
+| `FRAMES`          | 170         | Total frames (≈ duration in seconds × `FPS`)       |
+| `TICKS_PER_FRAME` | 1           | Simulation steps per frame — lower = slower motion |
+| `MAX_NODES`       | 2400        | Cap on node count (keeps the most-connected)       |
+| `INCLUDE_ORPHANS` | `false`     | Include notes that have no links                   |
+
+Force strengths, friction (`velocityDecay`) and the tag → color mapping are defined inline in the script.
+
+## Self-hosting the output
+
+To embed the animation in a README it needs a public URL. This repo ships a small nginx container that serves the `public/` folder:
 
 ```bash
 docker compose up -d --build
 ```
 
-### 3. Convert inside the container
-
-```bash
-docker exec obsidian-graph convert.sh /recordings/graph.mp4
-
-# Custom resolution and fps:
-docker exec obsidian-graph convert.sh /recordings/graph.mp4 1400 20
-```
-
-Output lands in `public/` and is immediately served by nginx.
-
-### 4. Embed in GitHub README
-
-```html
-<img src="https://obsidian.uinclis.de/graph.webp" alt="Obsidian Graph" width="800">
-```
-
-## Nginx Reverse Proxy
-
-Add to your existing nginx proxy config on the server:
+It listens on port `8920`. Put it behind your reverse proxy:
 
 ```nginx
 server {
     listen 443 ssl;
-    server_name obsidian.uinclis.de;
+    server_name graph.example.com;
 
     ssl_certificate     /path/to/cert.pem;
     ssl_certificate_key /path/to/key.pem;
@@ -54,14 +91,38 @@ server {
 }
 ```
 
-## File Structure
+Then embed it:
+
+```html
+<img src="https://graph.example.com/graph.webp" alt="Obsidian graph" width="800">
+```
+
+## Alternative: convert a screen recording
+
+If you'd rather record Obsidian's own Graph View, [`convert.sh`](convert.sh) turns a screen recording into the same optimized GIF + WebP:
+
+```bash
+docker exec obsidian-graph convert.sh /recordings/graph.mp4 [max_width] [fps]
+```
+
+## File structure
 
 ```
-Obsidian-Graph/
-├── Dockerfile           # nginx + ffmpeg
-├── docker-compose.yml   # container config
+obsidian-graph-gif/
+├── generate-graph.js    # main: vault → animated graph
+├── convert.sh           # alternative: screen recording → GIF/WebP
+├── Dockerfile           # nginx + ffmpeg image
+├── docker-compose.yml   # serves public/ on port 8920
 ├── nginx.conf           # static file serving
-├── convert.sh           # ffmpeg conversion script
 ├── recordings/          # drop screen recordings here
-└── public/              # served files (webp, gif)
+└── public/              # generated output (gitignored)
 ```
+
+## Contributing
+
+Issues and pull requests are welcome. Good starting points:
+
+- Make the `ffmpeg` path portable — default to `ffmpeg` on `PATH`
+- Make the vault path configurable instead of assuming the parent directory
+- Expose options as CLI flags instead of editing constants
+- Add labels or a color legend to the rendered animation
