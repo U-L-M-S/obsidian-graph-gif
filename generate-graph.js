@@ -29,23 +29,35 @@ const GIF_H      = 466;
 const DRAW_SCALE = (W / 1200) * SS; // node/line sizes, proportional to the original 1200px design
 const FPS        = 15;
 const FRAMES     = 170;   // ~11 seconds
-const TICKS_PER_FRAME = 1; // one sim step per frame — slow, smooth Obsidian-like settle
-const MAX_NODES  = 2400;  // effectively no cap — include all nodes
-const INCLUDE_ORPHANS = false; // drop notes with no links (they form a hard ring)
+const TICKS_PER_FRAME = 2; // sim steps per frame — 2 lets the layout fully settle within FRAMES
+const MAX_NODES  = 10000; // effectively no cap — include all nodes
+const INCLUDE_ORPHANS = true;    // orphans drift into the loose outer halo, like Obsidian
+const INCLUDE_UNRESOLVED = true; // ghost nodes for [[links]] without a note, like Obsidian
+const BG         = '#000000';
+const ZOOM       = 1.30;  // >1 zooms past the full bounding box so the orphan halo sits at the frame edge
+const PREVIEW    = !!process.env.PREVIEW; // render only the settled final frame → public/preview.png
 
 // Force layout — mirrors Obsidian's Graph View "Kräfte" sliders (each 0..1).
 // Obsidian's graph engine is closed-source, so these are approximated with
 // d3-force; adjust the values to match your own Graph View settings.
+// Normalized from the vault's real .obsidian/graph.json settings:
+// centerStrength 0.448, repelStrength 12.29/20, linkStrength 1, linkDistance 30/500
 const FORCES = {
-  center:       0.42, // Zentrierkraft   — pull toward the centre
-  repel:        0.55, // Abstoßungskraft — node-to-node repulsion
-  link:         0.90, // Linkkraft       — attraction strength along links
-  linkDistance: 0.09, // Linkabstand     — desired link length (low = tight clusters)
+  center:       0.45, // Zentrierkraft   — pull toward the centre
+  repel:        0.61, // Abstoßungskraft — node-to-node repulsion
+  link:         1.00, // Linkkraft       — attraction strength along links
+  linkDistance: 0.10, // Linkabstand     — desired link length (low = tight clusters)
 };
 
-// ── 1. Collect all .md files ─────────────────────────────────────────────────
+// Mirrors .obsidian/graph.json: tag nodes and attachment nodes are shown too.
+const SHOW_TAGS        = true;
+const SHOW_ATTACHMENTS = true;
+const ATTACH_EXT = /\.(png|jpe?g|gif|svg|webp|bmp|pdf|mp[34]|webm|ogg|wav|canvas|excalidraw)$/i;
+
+// ── 1. Collect all .md files (+ attachments) ─────────────────────────────────
 function collectNotes(dir) {
-  const results = [];
+  const notes = [];
+  const attachments = [];
   function walk(d) {
     let entries;
     try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
@@ -53,11 +65,12 @@ function collectNotes(dir) {
       if (e.name.startsWith('.') || e.name === 'Obsidian-Graph') continue;
       const p = path.join(d, e.name);
       if (e.isDirectory()) walk(p);
-      else if (e.name.endsWith('.md')) results.push(p);
+      else if (e.name.endsWith('.md')) notes.push(p);
+      else if (ATTACH_EXT.test(e.name)) attachments.push(e.name);
     }
   }
   walk(dir);
-  return results;
+  return { notes, attachments };
 }
 
 // ── 2. Parse a note ───────────────────────────────────────────────────────────
@@ -91,34 +104,63 @@ function parseNote(filePath) {
     if (dateMatch) createdDate = dateMatch[1];
   }
 
-  return { name, links: [...links], tags, createdDate };
+  // Inline body tags (#foo/bar) count too, like Obsidian's graph
+  const body = fmMatch ? content.slice(fmMatch[0].length) : content;
+  const bodyTags = body.match(/(?:^|\s)#([A-Za-zÄÖÜäöüß][\w/äöüÄÖÜß-]*)/g) || [];
+  for (const bt of bodyTags) tags.push(bt.trim().replace(/^#/, ''));
+
+  return { name, links: [...links], tags: [...new Set(tags)], createdDate };
 }
 
 // ── 3. Build graph ────────────────────────────────────────────────────────────
-function buildGraph(parsed) {
+function buildGraph(parsed, attachments) {
   const nodeMap = new Map();
   const nodes   = [];
+  const addNode = (key, node) => {
+    const id = nodes.length;
+    nodeMap.set(key, id);
+    nodes.push({ ...node, id, degree: 0 });
+    return id;
+  };
 
   for (const note of parsed) {
-    if (!nodeMap.has(note.name)) {
-      nodeMap.set(note.name, nodes.length);
-      nodes.push({ ...note, id: nodes.length, degree: 0 });
+    if (!nodeMap.has(note.name)) addNode(note.name, note);
+  }
+  if (SHOW_ATTACHMENTS) {
+    // Keyed by full filename (with extension) — that's how ![[img.png]] resolves
+    for (const a of attachments) {
+      if (!nodeMap.has(a)) addNode(a, { name: a, links: [], tags: [], attachment: true });
     }
   }
 
   const seen  = new Set();
   const edges = [];
+  const addEdge = (i, j) => {
+    if (i === j) return;
+    const key = Math.min(i, j) + '_' + Math.max(i, j);
+    if (seen.has(key)) return;
+    seen.add(key);
+    edges.push([i, j]);
+    nodes[i].degree++;
+    nodes[j].degree++;
+  };
 
-  for (let i = 0; i < nodes.length; i++) {
+  const noteCount = parsed.length; // tag/attachment/ghost nodes have no outgoing links
+  for (let i = 0; i < noteCount; i++) {
     for (const l of nodes[i].links) {
-      const j = nodeMap.get(l);
-      if (j === undefined || j === i) continue;
-      const key = Math.min(i, j) + '_' + Math.max(i, j);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      edges.push([i, j]);
-      nodes[i].degree++;
-      nodes[j].degree++;
+      let j = nodeMap.get(l);
+      if (j === undefined && INCLUDE_UNRESOLVED) {
+        j = addNode(l, { name: l, links: [], tags: [], unresolved: true });
+      }
+      if (j === undefined) continue;
+      addEdge(i, j);
+    }
+    if (SHOW_TAGS) {
+      for (const t of nodes[i].tags || []) {
+        let j = nodeMap.get('#' + t);
+        if (j === undefined) j = addNode('#' + t, { name: '#' + t, links: [], tags: [], tagNode: true });
+        addEdge(i, j);
+      }
     }
   }
 
@@ -144,10 +186,26 @@ function keepNodes(nodes, edges, keepSet) {
 // View "Kräfte" sliders (center / repel / link / link-distance). A forceX/forceY
 // pull toward the centre stands in for Obsidian's centre force, plus a collision
 // force keeps nodes from overlapping.
+// Small seeded PRNG so runs are reproducible (used to soften the orphan ring).
+function mulberry32(seed) {
+  return function () {
+    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 async function runSimulation(nodes, edges) {
   const d3 = await import('d3-force');
 
   const links = edges.map(([i, j]) => ({ source: i, target: j }));
+
+  // Identical orphans all settle at the same equilibrium radius → a hard circle.
+  // Jitter each orphan's centering strength so they spread into the loose,
+  // scattered halo Obsidian shows instead.
+  const rng = mulberry32(42);
+  for (const n of nodes) n.centerK = n.degree === 0 ? 1.2 + 1.8 * rng() : 1;
 
   // Map the Obsidian-style 0..1 force sliders onto d3-force parameters.
   const lerp = (a, b, t) => a + (b - a) * t;
@@ -168,9 +226,9 @@ async function runSimulation(nodes, edges) {
     .force('charge',  d3.forceManyBody().strength(chargeStrength))
     .force('center',  d3.forceCenter(0, 0).strength(0.5))
     .force('link',    d3.forceLink(links).distance(linkDistance).strength(linkStrength))
-    .force('collide', d3.forceCollide(d => nodeRadius(d) + 4).iterations(3))
-    .force('x',       d3.forceX(0).strength(centerStrength))
-    .force('y',       d3.forceY(0).strength(centerStrength))
+    .force('collide', d3.forceCollide(d => nodeRadius(d) + 6).iterations(3))
+    .force('x',       d3.forceX(0).strength(n => centerStrength * n.centerK))
+    .force('y',       d3.forceY(0).strength(n => centerStrength * n.centerK))
     .stop();
 
   // Capture a snapshot of every node's position per animation frame so the
@@ -187,21 +245,36 @@ async function runSimulation(nodes, edges) {
 
 // ── 5. Node radius — sqrt(degree), like the Digital Garden graph ─────────────
 function nodeRadius(node) {
-  return 2 + Math.sqrt(node.degree || 0);
+  return 0.7 + 0.55 * Math.sqrt(node.degree || 0);
 }
 
 // ── 6. Node color by tags / name ──────────────────────────────────────────────
+// Color groups replicated from .obsidian/graph.json (same order — first match
+// wins, like Obsidian). Tag / attachment / unresolved use Obsidian's default
+// dark-theme node colors.
+const COLOR_GROUPS = [
+  ['täglicheNotiz',        '#fffaf0'],
+  ['netzwerk',             '#ff1493'],
+  ['GFN',                  '#00d9ff'],
+  ['informatik/code',      '#a747ff'],
+  ['sicherheit',           '#ff9e33'],
+  ['excalidraw',           '#49a5df'],
+  ['informatik/netzwerk',  '#ff47bc'],
+  ['informatik/datenbank', '#daff33'],
+  ['sicherheit/hardware',  '#33ffa8'],
+];
+
 function nodeColor(node) {
-  for (const tag of (node.tags || [])) {
-    if (tag.startsWith('GFN'))          return '#50fa7b'; // green
-    if (tag.startsWith('täglicheNotiz'))return '#f1fa8c'; // yellow
-    if (tag.startsWith('informatik'))   return '#8be9fd'; // cyan
-    if (tag.startsWith('sprache'))      return '#ffb86c'; // orange
-    if (tag.startsWith('kindle') || tag.startsWith('person')) return '#ff79c6'; // pink
+  if (node.tagNode)     return '#6bcf6e'; // tag nodes — green
+  if (node.attachment)  return '#e2e578'; // attachment files — pale yellow
+  if (node.unresolved)  return '#4b4b52'; // ghost node — Obsidian fades these out
+  for (const [prefix, color] of COLOR_GROUPS) {
+    for (const tag of (node.tags || [])) {
+      if (tag === prefix || tag.startsWith(prefix + '/')) return color;
+    }
   }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(node.name)) return '#f1fa8c'; // daily
-  if (node.name.startsWith('LF'))              return '#50fa7b'; // LF note
-  return '#c0c0c0';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(node.name)) return '#fffaf0'; // daily without tag
+  return '#b8b8b8';
 }
 
 // ── 7. Camera transform — fit the settled layout to the render canvas ────────
@@ -216,7 +289,9 @@ function computeTransform(finalSnapshot) {
   const pad    = RW * 0.04;
   const rangeX = maxX - minX || 1;
   const rangeY = maxY - minY || 1;
-  const scale  = Math.min((RW - pad * 2) / rangeX, (RH - pad * 2) / rangeY);
+  // ZOOM > 1 pushes the outermost orphans to (or past) the frame edge, matching
+  // Obsidian's default framing where the halo is partially cropped.
+  const scale  = Math.min((RW - pad * 2) / rangeX, (RH - pad * 2) / rangeY) * ZOOM;
   const offX   = (RW - rangeX * scale) / 2 - minX * scale;
   const offY   = (RH - rangeY * scale) / 2 - minY * scale;
   return { scale, offX, offY };
@@ -229,7 +304,7 @@ async function renderFrame(snapshot, nodes, edges, transform, frameIdx) {
   const ctx = img.getContext('2d');
 
   // Background
-  ctx.fillStyle = '#0d0d0d';
+  ctx.fillStyle = BG;
   ctx.fillRect(0, 0, RW, RH);
 
   const { scale, offX, offY } = transform;
@@ -238,7 +313,7 @@ async function renderFrame(snapshot, nodes, edges, transform, frameIdx) {
 
   // Edges — draw first (behind nodes)
   ctx.strokeStyle = '#3a3a3a';
-  ctx.lineWidth   = 0.8 * DRAW_SCALE;
+  ctx.lineWidth   = 0.55 * DRAW_SCALE;
   for (const [i, j] of edges) {
     ctx.beginPath();
     ctx.moveTo(px(i), py(i));
@@ -267,12 +342,12 @@ async function renderFrame(snapshot, nodes, edges, transform, frameIdx) {
 // ── Main ──────────────────────────────────────────────────────────────────────
 async function main() {
   console.log('Step 1/5  Reading notes...');
-  const files  = collectNotes(VAULT);
+  const { notes: files, attachments } = collectNotes(VAULT);
   const parsed = files.map(parseNote).filter(Boolean);
-  console.log(`  Found ${parsed.length} notes`);
+  console.log(`  Found ${parsed.length} notes, ${attachments.length} attachments`);
 
   console.log('Step 2/5  Building graph...');
-  let { nodes, edges } = buildGraph(parsed);
+  let { nodes, edges } = buildGraph(parsed, attachments);
   console.log(`  ${nodes.length} nodes, ${edges.length} edges`);
 
   // Drop orphan notes (no links) — they otherwise settle into a hard outer ring
@@ -299,6 +374,16 @@ async function main() {
   if (fs.existsSync(FRAMES_DIR)) fs.rmSync(FRAMES_DIR, { recursive: true });
   fs.mkdirSync(FRAMES_DIR, { recursive: true });
   fs.mkdirSync(PUBLIC_DIR, { recursive: true });
+
+  // Preview mode: render only the settled final frame for quick visual tuning.
+  if (PREVIEW) {
+    await renderFrame(snapshots[FRAMES - 1], nodes, edges, transform, 0);
+    const frame   = path.join(FRAMES_DIR, 'frame_0000.png').replace(/\\/g, '/');
+    const preview = path.join(PUBLIC_DIR, 'preview.png').replace(/\\/g, '/');
+    execSync(`"${FFMPEG}" -y -i "${frame}" -vf "scale=${W}:${H}:flags=lanczos" -update 1 -frames:v 1 "${preview}"`, { stdio: 'pipe' });
+    console.log(`\nPreview → ${preview}`);
+    return;
+  }
 
   for (let f = 0; f < FRAMES; f++) {
     await renderFrame(snapshots[f], nodes, edges, transform, f);

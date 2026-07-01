@@ -14,7 +14,7 @@ No screen recording, no browser. A single Node.js script scans your vault, build
 4. Renders each simulation step to a PNG frame with [`pureimage`](https://github.com/joshmarinacci/node-pureimage), a pure-JS canvas (no native build dependencies)
 5. Encodes the frames into a looping GIF + WebP with `ffmpeg`
 
-Nodes are colored by tag and sized by how many connections they have. Orphan notes (no links) are dropped so the layout stays clean and organic.
+Nodes are colored by tag and sized by how many connections they have. Like Obsidian's Graph View it also shows tag nodes, attachments, unresolved links (as faded ghost nodes) and orphan notes — orphans drift into the loose halo around the connected core.
 
 ## Requirements
 
@@ -39,6 +39,12 @@ node generate-graph.js
 
 The animation is written to `public/graph.gif` and `public/graph.webp`.
 
+For quick tuning there is a preview mode that runs the full simulation but renders only the settled final frame to `public/preview.png` (no GIF/WebP encoding):
+
+```bash
+PREVIEW=1 node generate-graph.js
+```
+
 ### ffmpeg path
 
 The script reads ffmpeg from the `FFMPEG_PATH` environment variable, falling back to a hard-coded Windows path. Point it at your own install:
@@ -61,10 +67,14 @@ Tweak the constants at the top of [`generate-graph.js`](generate-graph.js):
 | `FPS`             | 15          | Frames per second                                  |
 | `FRAMES`          | 170         | Total frames (≈ duration in seconds × `FPS`)       |
 | `TICKS_PER_FRAME` | 1           | Simulation steps per frame — lower = slower motion |
-| `MAX_NODES`       | 2400        | Cap on node count (keeps the most-connected)       |
-| `INCLUDE_ORPHANS` | `false`     | Include notes that have no links                   |
+| `MAX_NODES`       | 10000       | Cap on node count (keeps the most-connected)       |
+| `INCLUDE_ORPHANS` | `true`      | Include notes that have no links (outer halo)      |
+| `INCLUDE_UNRESOLVED` | `true`   | Ghost nodes for `[[links]]` without a note         |
+| `SHOW_TAGS`       | `true`      | Tag nodes, like Obsidian's "Tags" toggle           |
+| `SHOW_ATTACHMENTS`| `true`      | Attachment file nodes (images, PDFs, …)            |
+| `ZOOM`            | 1.30        | Zoom past the bounding box so the halo hits the frame edge |
 
-Force strengths, friction (`velocityDecay`) and the tag → color mapping are defined inline in the script.
+The `FORCES` sliders and the `COLOR_GROUPS` tag → color mapping mirror the vault's own Graph View settings (`.obsidian/graph.json`) — adjust both to match your setup.
 
 ## Self-hosting the output
 
