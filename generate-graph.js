@@ -19,13 +19,29 @@ const pureimage = require('pureimage');
 const VAULT      = path.resolve(__dirname, '..');
 const FRAMES_DIR = path.join(__dirname, 'frames');
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const W          = 1200;
-const H          = 700;
+const W          = 1300;  // final output width  (WebP)
+const H          = 758;   // final output height (WebP)
+const SS         = 2;     // supersample factor — render large, downscale → anti-aliasing
+const RW         = W * SS; // render-canvas width
+const RH         = H * SS; // render-canvas height
+const GIF_W      = 800;   // GIF (fallback only) downscaled further to keep file size down
+const GIF_H      = 466;
+const DRAW_SCALE = (W / 1200) * SS; // node/line sizes, proportional to the original 1200px design
 const FPS        = 15;
 const FRAMES     = 170;   // ~11 seconds
 const TICKS_PER_FRAME = 1; // one sim step per frame — slow, smooth Obsidian-like settle
 const MAX_NODES  = 2400;  // effectively no cap — include all nodes
 const INCLUDE_ORPHANS = false; // drop notes with no links (they form a hard ring)
+
+// Force layout — mirrors Obsidian's Graph View "Kräfte" sliders (each 0..1).
+// Obsidian's graph engine is closed-source, so these are approximated with
+// d3-force; adjust the values to match your own Graph View settings.
+const FORCES = {
+  center:       0.42, // Zentrierkraft   — pull toward the centre
+  repel:        0.55, // Abstoßungskraft — node-to-node repulsion
+  link:         0.90, // Linkkraft       — attraction strength along links
+  linkDistance: 0.09, // Linkabstand     — desired link length (low = tight clusters)
+};
 
 // ── 1. Collect all .md files ─────────────────────────────────────────────────
 function collectNotes(dir) {
@@ -124,24 +140,37 @@ function keepNodes(nodes, edges, keepSet) {
 }
 
 // ── 4. d3-force simulation ────────────────────────────────────────────────────
-// Force recipe based on the Digital Garden site's full graph (graphScript.njk):
-// strong charge repulsion, fixed-distance links and collision (no overlap).
-// Unlike DG we use a weak forceX/forceY toward the centre instead of forceRadial
-// — radial pins orphan notes into a hard ring, whereas X/Y pulls them into a
-// loose halo around the connected core, like Obsidian's own graph view.
+// d3-force layout driven by the FORCES config, which mirrors Obsidian's Graph
+// View "Kräfte" sliders (center / repel / link / link-distance). A forceX/forceY
+// pull toward the centre stands in for Obsidian's centre force, plus a collision
+// force keeps nodes from overlapping.
 async function runSimulation(nodes, edges) {
   const d3 = await import('d3-force');
 
   const links = edges.map(([i, j]) => ({ source: i, target: j }));
 
+  // Map the Obsidian-style 0..1 force sliders onto d3-force parameters.
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const centerStrength = lerp(0.005, 0.16, FORCES.center);   // Zentrierkraft  → forceX/Y
+  const chargeStrength = -lerp(30, 450, FORCES.repel);       // Abstoßungskraft → charge
+  const linkStrengthK  = lerp(0.3, 1.2, FORCES.link);        // Linkkraft → link-strength factor
+  const linkDistance   = lerp(15, 200, FORCES.linkDistance); // Linkabstand → link length
+
+  // d3's default link strength is 1/min(endpoint degrees); scale it by the slider.
+  const linkStrength = l => {
+    const s = typeof l.source === 'object' ? l.source : nodes[l.source];
+    const t = typeof l.target === 'object' ? l.target : nodes[l.target];
+    return linkStrengthK / Math.min(s.degree || 1, t.degree || 1);
+  };
+
   const sim = d3.forceSimulation(nodes)
     .velocityDecay(0.55) // extra friction — nodes glide into place instead of snapping
-    .force('charge',  d3.forceManyBody().strength(-260))
+    .force('charge',  d3.forceManyBody().strength(chargeStrength))
     .force('center',  d3.forceCenter(0, 0).strength(0.5))
-    .force('link',    d3.forceLink(links).distance(55))
+    .force('link',    d3.forceLink(links).distance(linkDistance).strength(linkStrength))
     .force('collide', d3.forceCollide(d => nodeRadius(d) + 4).iterations(3))
-    .force('x',       d3.forceX(0).strength(0.055))
-    .force('y',       d3.forceY(0).strength(0.055))
+    .force('x',       d3.forceX(0).strength(centerStrength))
+    .force('y',       d3.forceY(0).strength(centerStrength))
     .stop();
 
   // Capture a snapshot of every node's position per animation frame so the
@@ -175,7 +204,7 @@ function nodeColor(node) {
   return '#c0c0c0';
 }
 
-// ── 7. Camera transform — fit the settled layout to the canvas ───────────────
+// ── 7. Camera transform — fit the settled layout to the render canvas ────────
 function computeTransform(finalSnapshot) {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   for (const [x, y] of finalSnapshot) {
@@ -184,23 +213,24 @@ function computeTransform(finalSnapshot) {
     if (y < minY) minY = y;
     if (y > maxY) maxY = y;
   }
-  const pad    = 60;
+  const pad    = RW * 0.04;
   const rangeX = maxX - minX || 1;
   const rangeY = maxY - minY || 1;
-  const scale  = Math.min((W - pad * 2) / rangeX, (H - pad * 2) / rangeY);
-  const offX   = (W - rangeX * scale) / 2 - minX * scale;
-  const offY   = (H - rangeY * scale) / 2 - minY * scale;
+  const scale  = Math.min((RW - pad * 2) / rangeX, (RH - pad * 2) / rangeY);
+  const offX   = (RW - rangeX * scale) / 2 - minX * scale;
+  const offY   = (RH - rangeY * scale) / 2 - minY * scale;
   return { scale, offX, offY };
 }
 
 // ── 8. Render one frame ───────────────────────────────────────────────────────
 async function renderFrame(snapshot, nodes, edges, transform, frameIdx) {
-  const img = pureimage.make(W, H);
+  // Rendered at RW×RH (supersampled); ffmpeg downscales it for anti-aliasing.
+  const img = pureimage.make(RW, RH);
   const ctx = img.getContext('2d');
 
   // Background
   ctx.fillStyle = '#0d0d0d';
-  ctx.fillRect(0, 0, W, H);
+  ctx.fillRect(0, 0, RW, RH);
 
   const { scale, offX, offY } = transform;
   const px = i => snapshot[i][0] * scale + offX;
@@ -208,7 +238,7 @@ async function renderFrame(snapshot, nodes, edges, transform, frameIdx) {
 
   // Edges — draw first (behind nodes)
   ctx.strokeStyle = '#3a3a3a';
-  ctx.lineWidth   = 0.8;
+  ctx.lineWidth   = 0.8 * DRAW_SCALE;
   for (const [i, j] of edges) {
     ctx.beginPath();
     ctx.moveTo(px(i), py(i));
@@ -220,7 +250,7 @@ async function renderFrame(snapshot, nodes, edges, transform, frameIdx) {
   for (let i = 0; i < nodes.length; i++) {
     ctx.fillStyle = nodeColor(nodes[i]);
     ctx.beginPath();
-    ctx.arc(px(i), py(i), nodeRadius(nodes[i]), 0, Math.PI * 2);
+    ctx.arc(px(i), py(i), nodeRadius(nodes[i]) * DRAW_SCALE, 0, Math.PI * 2);
     ctx.fill();
   }
 
@@ -282,9 +312,14 @@ async function main() {
   const gifOut       = path.join(PUBLIC_DIR, 'graph.gif').replace(/\\/g, '/');
   const webpOut      = path.join(PUBLIC_DIR, 'graph.webp').replace(/\\/g, '/');
 
-  execSync(`"${FFMPEG}" -y -framerate ${FPS} -i "${framePattern}" -vf "palettegen=stats_mode=diff" "${palette}"`, { stdio: 'inherit' });
-  execSync(`"${FFMPEG}" -y -framerate ${FPS} -i "${framePattern}" -i "${palette}" -lavfi "paletteuse=dither=floyd_steinberg" -loop 0 "${gifOut}"`, { stdio: 'inherit' });
-  execSync(`"${FFMPEG}" -y -framerate ${FPS} -i "${framePattern}" -vcodec libwebp -lossless 0 -compression_level 6 -quality 80 -loop 0 -an "${webpOut}"`, { stdio: 'inherit' });
+  // Supersampled frames are downscaled here with the lanczos filter — this is
+  // what produces smooth, anti-aliased edges in the final GIF/WebP.
+  const gifScale  = `scale=${GIF_W}:${GIF_H}:flags=lanczos`;
+  const webpScale = `scale=${W}:${H}:flags=lanczos`;
+
+  execSync(`"${FFMPEG}" -y -framerate ${FPS} -i "${framePattern}" -vf "${gifScale},palettegen=max_colors=256:stats_mode=diff" "${palette}"`, { stdio: 'inherit' });
+  execSync(`"${FFMPEG}" -y -framerate ${FPS} -i "${framePattern}" -i "${palette}" -lavfi "${gifScale}[s];[s][1:v]paletteuse=dither=floyd_steinberg" -loop 0 "${gifOut}"`, { stdio: 'inherit' });
+  execSync(`"${FFMPEG}" -y -framerate ${FPS} -i "${framePattern}" -vf "${webpScale}" -vcodec libwebp -lossless 0 -compression_level 6 -quality 80 -loop 0 -an "${webpOut}"`, { stdio: 'inherit' });
 
   const gifSize  = (fs.statSync(gifOut).size  / 1024 / 1024).toFixed(1);
   const webpSize = (fs.statSync(webpOut).size / 1024 / 1024).toFixed(1);
