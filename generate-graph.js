@@ -34,7 +34,7 @@ const MAX_NODES  = 10000; // effectively no cap — include all nodes
 const INCLUDE_ORPHANS = true;    // orphans drift into the loose outer halo, like Obsidian
 const INCLUDE_UNRESOLVED = true; // ghost nodes for [[links]] without a note, like Obsidian
 const BG         = '#000000';
-const ZOOM       = 1.30;  // >1 zooms past the full bounding box so the orphan halo sits at the frame edge
+const ZOOM       = 1.00;  // 1.0 fits the whole graph incl. orphan ring, like Obsidian's fit view
 const PREVIEW    = !!process.env.PREVIEW; // render only the settled final frame → public/preview.png
 
 // Force layout — mirrors Obsidian's Graph View "Kräfte" sliders (each 0..1).
@@ -43,16 +43,16 @@ const PREVIEW    = !!process.env.PREVIEW; // render only the settled final frame
 // Normalized from the vault's real .obsidian/graph.json settings:
 // centerStrength 0.448, repelStrength 12.29/20, linkStrength 1, linkDistance 30/500
 const FORCES = {
-  center:       0.45, // Zentrierkraft   — pull toward the centre
-  repel:        0.61, // Abstoßungskraft — node-to-node repulsion
+  center:       0.32, // Zentrierkraft   — pull toward the centre
+  repel:        0.85, // Abstoßungskraft — node-to-node repulsion
   link:         1.00, // Linkkraft       — attraction strength along links
-  linkDistance: 0.10, // Linkabstand     — desired link length (low = tight clusters)
+  linkDistance: 0.28, // Linkabstand     — desired link length (low = tight clusters)
 };
 
 // Mirrors .obsidian/graph.json: tag nodes and attachment nodes are shown too.
 const SHOW_TAGS        = true;
 const SHOW_ATTACHMENTS = true;
-const ATTACH_EXT = /\.(png|jpe?g|gif|svg|webp|bmp|pdf|mp[34]|webm|ogg|wav|canvas|excalidraw)$/i;
+const ATTACH_EXT = /\.(png|jpe?g|gif|svg|webp|avif|bmp|pdf|mp[34]|m4a|flac|og[gv]|opus|wav|webm|mov|mkv|canvas|base|excalidraw)$/i;
 
 // ── 1. Collect all .md files (+ attachments) ─────────────────────────────────
 function collectNotes(dir) {
@@ -87,19 +87,26 @@ function parseNote(filePath) {
     if (l) links.add(l);
   }
 
+  // Parse a frontmatter list property (block list or inline [a, b] array)
+  const fmList = (fm, prop) => {
+    const block = fm.match(new RegExp(`^${prop}:\\s*\\r?\\n((?:[ \\t]+-[ \\t]+[^\\r\\n]+\\r?\\n?)*)`, 'm'));
+    if (block) {
+      return (block[1].match(/[ \t]+-[ \t]+([^\r\n]+)/g) || [])
+        .map(t => t.replace(/^[ \t]+-[ \t]+/, '').trim());
+    }
+    const inline = fm.match(new RegExp(`^${prop}:\\s*\\[([^\\]]+)\\]`, 'm'));
+    if (inline) return inline[1].split(',').map(t => t.trim().replace(/['"]/g, ''));
+    return [];
+  };
+
   let tags = [];
+  let aliases = [];
   let createdDate = null;
   const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (fmMatch) {
     const fm = fmMatch[1];
-    const blockMatch = fm.match(/^tags:\s*\r?\n((?:[ \t]+-[ \t]+[^\r\n]+\r?\n?)*)/m);
-    if (blockMatch) {
-      tags = (blockMatch[1].match(/[ \t]+-[ \t]+([^\r\n]+)/g) || [])
-        .map(t => t.replace(/^[ \t]+-[ \t]+/, '').trim());
-    } else {
-      const inline = fm.match(/^tags:\s*\[([^\]]+)\]/m);
-      if (inline) tags = inline[1].split(',').map(t => t.trim().replace(/['"]/g, ''));
-    }
+    tags = fmList(fm, 'tags');
+    aliases = fmList(fm, 'aliases').filter(Boolean);
     const dateMatch = fm.match(/created_date:\s*(\S+)/);
     if (dateMatch) createdDate = dateMatch[1];
   }
@@ -109,29 +116,46 @@ function parseNote(filePath) {
   const bodyTags = body.match(/(?:^|\s)#([A-Za-zÄÖÜäöüß][\w/äöüÄÖÜß-]*)/g) || [];
   for (const bt of bodyTags) tags.push(bt.trim().replace(/^#/, ''));
 
-  return { name, links: [...links], tags: [...new Set(tags)], createdDate };
+  return { name, links: [...links], tags: [...new Set(tags)], aliases, createdDate };
 }
 
 // ── 3. Build graph ────────────────────────────────────────────────────────────
 function buildGraph(parsed, attachments) {
-  const nodeMap = new Map();
-  const nodes   = [];
+  const nodeMap  = new Map(); // lowercased name → id (Obsidian links are case-insensitive)
+  const aliasMap = new Map(); // lowercased frontmatter alias → id
+  const nodes    = [];
+  const norm = s => s.toLowerCase();
   const addNode = (key, node) => {
     const id = nodes.length;
-    nodeMap.set(key, id);
+    nodeMap.set(norm(key), id);
     nodes.push({ ...node, id, degree: 0 });
     return id;
   };
 
   for (const note of parsed) {
-    if (!nodeMap.has(note.name)) addNode(note.name, note);
+    if (!nodeMap.has(norm(note.name))) {
+      const id = addNode(note.name, note);
+      for (const a of note.aliases || []) {
+        if (!aliasMap.has(norm(a))) aliasMap.set(norm(a), id);
+      }
+    }
   }
   if (SHOW_ATTACHMENTS) {
     // Keyed by full filename (with extension) — that's how ![[img.png]] resolves
     for (const a of attachments) {
-      if (!nodeMap.has(a)) addNode(a, { name: a, links: [], tags: [], attachment: true });
+      if (!nodeMap.has(norm(a))) addNode(a, { name: a, links: [], tags: [], attachment: true });
     }
   }
+
+  // Resolve a wikilink target like Obsidian: strip any path and #heading,
+  // match case-insensitively, then fall back to frontmatter aliases.
+  const resolve = l => {
+    const base = norm(l.split('/').pop().trim());
+    let j = nodeMap.get(base);
+    if (j === undefined) j = nodeMap.get(base + '.md');
+    if (j === undefined) j = aliasMap.get(base);
+    return j;
+  };
 
   const seen  = new Set();
   const edges = [];
@@ -148,9 +172,9 @@ function buildGraph(parsed, attachments) {
   const noteCount = parsed.length; // tag/attachment/ghost nodes have no outgoing links
   for (let i = 0; i < noteCount; i++) {
     for (const l of nodes[i].links) {
-      let j = nodeMap.get(l);
+      let j = resolve(l);
       if (j === undefined && INCLUDE_UNRESOLVED) {
-        j = addNode(l, { name: l, links: [], tags: [], unresolved: true });
+        j = addNode(l.split('/').pop().trim(), { name: l, links: [], tags: [], unresolved: true });
       }
       if (j === undefined) continue;
       addEdge(i, j);
@@ -205,7 +229,7 @@ async function runSimulation(nodes, edges) {
   // Jitter each orphan's centering strength so they spread into the loose,
   // scattered halo Obsidian shows instead.
   const rng = mulberry32(42);
-  for (const n of nodes) n.centerK = n.degree === 0 ? 1.2 + 1.8 * rng() : 1;
+  for (const n of nodes) n.centerK = n.degree === 0 ? 1.0 + 0.35 * rng() : 1;
 
   // Map the Obsidian-style 0..1 force sliders onto d3-force parameters.
   const lerp = (a, b, t) => a + (b - a) * t;
@@ -226,7 +250,7 @@ async function runSimulation(nodes, edges) {
     .force('charge',  d3.forceManyBody().strength(chargeStrength))
     .force('center',  d3.forceCenter(0, 0).strength(0.5))
     .force('link',    d3.forceLink(links).distance(linkDistance).strength(linkStrength))
-    .force('collide', d3.forceCollide(d => nodeRadius(d) + 6).iterations(3))
+    .force('collide', d3.forceCollide(d => nodeRadius(d) + 8).iterations(3))
     .force('x',       d3.forceX(0).strength(n => centerStrength * n.centerK))
     .force('y',       d3.forceY(0).strength(n => centerStrength * n.centerK))
     .stop();

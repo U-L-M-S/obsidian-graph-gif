@@ -72,7 +72,7 @@ Tweak the constants at the top of [`generate-graph.js`](generate-graph.js):
 | `INCLUDE_UNRESOLVED` | `true`   | Ghost nodes for `[[links]]` without a note         |
 | `SHOW_TAGS`       | `true`      | Tag nodes, like Obsidian's "Tags" toggle           |
 | `SHOW_ATTACHMENTS`| `true`      | Attachment file nodes (images, PDFs, …)            |
-| `ZOOM`            | 1.30        | Zoom past the bounding box so the halo hits the frame edge |
+| `ZOOM`            | 1.00        | Camera fit — 1.0 fits the whole graph incl. orphan ring |
 
 The `FORCES` sliders and the `COLOR_GROUPS` tag → color mapping mirror the vault's own Graph View settings (`.obsidian/graph.json`) — adjust both to match your setup.
 
