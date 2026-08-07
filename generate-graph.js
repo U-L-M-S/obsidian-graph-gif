@@ -48,8 +48,9 @@ const INCLUDE_UNRESOLVED = !(GRAPH_CFG?.hideUnresolved ?? false); // ghost nodes
 const BG         = '#000000'; // --background-primary of the Vanilla AMOLED theme (true black)
 const ZOOM       = 1.00;  // 1.0 fits the whole graph incl. orphan ring, like Obsidian's fit view
 const PREVIEW    = !!process.env.PREVIEW; // render only the settled final frame → public/preview.png
-const WEBP_LOSSLESS = true; // VP8L is pixel-exact; lossy WebP is always YUV 4:2:0, which bleeds
-                            // the chroma of 1-3px nodes over the dark background (false → lossy q90)
+const WEBP_LOSSLESS = false; // VP8L is pixel-exact but ~40 MB at 1600px — too heavy for a README
+                             // embed. Lossy q78 at 1600px keeps the chroma plane at 800px, which
+                             // exactly covers the README's 800px display width (no visible bleed).
 
 // Force layout — Obsidian's Graph View "Kräfte" sliders, normalized to 0..1:
 // centerStrength and linkStrength are stored 0..1 already, repelStrength is
@@ -475,7 +476,7 @@ async function main() {
   const webpScale = `scale=${W}:${H}:flags=lanczos`;
   const webpEnc   = WEBP_LOSSLESS
     ? '-lossless 1 -quality 100 -compression_level 6'
-    : '-lossless 0 -quality 90 -preset drawing -compression_level 6';
+    : '-lossless 0 -quality 78 -preset drawing -compression_level 6';
 
   // bayer dither is temporally stable — floyd_steinberg re-dithers every frame,
   // which shimmers on the long settled tail of the loop.

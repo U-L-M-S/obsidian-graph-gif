@@ -4,7 +4,7 @@ Generate an animated graph of your Obsidian vault — a force-directed *knowledg
 
 No screen recording, no browser. A single Node.js script scans your vault, builds the link graph, runs a physics simulation, and renders the animation.
 
-<img src="https://obsidian.uinclis.de/graph.webp" alt="Obsidian graph animation" width="800">
+<img src="https://obsidian.uinclis.de/graph.webp?v=2026-08-07" alt="Obsidian graph animation" width="800">
 
 ## How it works
 
