@@ -1,0 +1,10 @@
+{
+  "id": "animated-graph-export",
+  "name": "Animated Graph Export",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Export your vault's graph as an animated WebP or GIF — the settling force-directed graph, with your theme colors and Graph View settings.",
+  "author": "U-L-M-S",
+  "authorUrl": "https://github.com/U-L-M-S",
+  "isDesktopOnly": true
+}
