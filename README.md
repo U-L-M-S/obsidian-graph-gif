@@ -63,18 +63,16 @@ Tweak the constants at the top of [`generate-graph.js`](generate-graph.js):
 
 | Constant          | Default     | Description                                        |
 |-------------------|-------------|----------------------------------------------------|
-| `W` × `H`         | 1200 × 700  | Canvas size in pixels                              |
+| `W` × `H`         | 1600 × 933  | Canvas size in pixels                              |
+| `SS`              | 3           | Supersample factor — render at `SS`×, downscale for anti-aliasing |
 | `FPS`             | 15          | Frames per second                                  |
 | `FRAMES`          | 170         | Total frames (≈ duration in seconds × `FPS`)       |
-| `TICKS_PER_FRAME` | 1           | Simulation steps per frame — lower = slower motion |
+| `TICKS_PER_FRAME` | 2           | Simulation steps per frame — lower = slower motion |
 | `MAX_NODES`       | 10000       | Cap on node count (keeps the most-connected)       |
-| `INCLUDE_ORPHANS` | `true`      | Include notes that have no links (outer halo)      |
-| `INCLUDE_UNRESOLVED` | `true`   | Ghost nodes for `[[links]]` without a note         |
-| `SHOW_TAGS`       | `true`      | Tag nodes, like Obsidian's "Tags" toggle           |
-| `SHOW_ATTACHMENTS`| `true`      | Attachment file nodes (images, PDFs, …)            |
+| `WEBP_LOSSLESS`   | `true`      | Lossless WebP (pixel-exact) — `false` for smaller lossy q90 |
 | `ZOOM`            | 1.00        | Camera fit — 1.0 fits the whole graph incl. orphan ring |
 
-The `FORCES` sliders and the `COLOR_GROUPS` tag → color mapping mirror the vault's own Graph View settings (`.obsidian/graph.json`) — adjust both to match your setup.
+The Graph View settings themselves — filter toggles (tags, attachments, orphans, unresolved), forces, color groups and node/line size multipliers — are read from your vault's `.obsidian/graph.json` at run time, and Obsidian's Excluded files (`.obsidian/app.json`) are skipped, so the render follows your actual Graph View automatically. Built-in fallbacks apply when those files are missing.
 
 ## Self-hosting the output
 
@@ -106,6 +104,10 @@ Then embed it:
 ```html
 <img src="https://graph.example.com/graph.webp" alt="Obsidian graph" width="800">
 ```
+
+nginx serves the images with a 30-day immutable cache, and GitHub's camo proxy caches
+embeds on its own — after re-rendering, bump the embed URL (`graph.webp?v=2`) so
+viewers actually receive the new file.
 
 ## Alternative: convert a screen recording
 
