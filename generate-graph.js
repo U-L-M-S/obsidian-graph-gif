@@ -19,52 +19,84 @@ const pureimage = require('pureimage');
 const VAULT      = path.resolve(__dirname, '..');
 const FRAMES_DIR = path.join(__dirname, 'frames');
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const W          = 1300;  // final output width  (WebP)
-const H          = 758;   // final output height (WebP)
-const SS         = 2;     // supersample factor — render large, downscale → anti-aliasing
+
+// ── Vault-coupled settings — read from ../.obsidian at run time ──────────────
+// graph.json supplies the Graph View toggles, forces, color groups and size
+// multipliers; app.json supplies the "Excluded files" filters. The fallbacks
+// below replicate this vault's audited state (Obsidian 1.12.7, 2026-08-07) so
+// the script still works standalone.
+function readVaultJson(name) {
+  try { return JSON.parse(fs.readFileSync(path.join(VAULT, '.obsidian', name), 'utf-8')); }
+  catch { return null; }
+}
+const GRAPH_CFG = readVaultJson('graph.json');
+const APP_CFG   = readVaultJson('app.json');
+
+const W          = 1600;  // final output width  (WebP) — 2× the 800px README embed, sharp on HiDPI
+const H          = 933;   // final output height (WebP)
+const SS         = 3;     // supersample factor — render large, downscale → anti-aliasing
 const RW         = W * SS; // render-canvas width
 const RH         = H * SS; // render-canvas height
 const GIF_W      = 800;   // GIF (fallback only) downscaled further to keep file size down
-const GIF_H      = 466;
 const DRAW_SCALE = (W / 1200) * SS; // node/line sizes, proportional to the original 1200px design
 const FPS        = 15;
 const FRAMES     = 170;   // ~11 seconds
 const TICKS_PER_FRAME = 2; // sim steps per frame — 2 lets the layout fully settle within FRAMES
 const MAX_NODES  = 10000; // effectively no cap — include all nodes
-const INCLUDE_ORPHANS = true;    // orphans drift into the loose outer halo, like Obsidian
-const INCLUDE_UNRESOLVED = true; // ghost nodes for [[links]] without a note, like Obsidian
-const BG         = '#000000';
+const INCLUDE_ORPHANS    = GRAPH_CFG?.showOrphans ?? true;        // loose outer halo, like Obsidian
+const INCLUDE_UNRESOLVED = !(GRAPH_CFG?.hideUnresolved ?? false); // ghost nodes for [[links]] without a note
+const BG         = '#000000'; // --background-primary of the Vanilla AMOLED theme (true black)
 const ZOOM       = 1.00;  // 1.0 fits the whole graph incl. orphan ring, like Obsidian's fit view
 const PREVIEW    = !!process.env.PREVIEW; // render only the settled final frame → public/preview.png
+const WEBP_LOSSLESS = true; // VP8L is pixel-exact; lossy WebP is always YUV 4:2:0, which bleeds
+                            // the chroma of 1-3px nodes over the dark background (false → lossy q90)
 
-// Force layout — mirrors Obsidian's Graph View "Kräfte" sliders (each 0..1).
-// Obsidian's graph engine is closed-source, so these are approximated with
-// d3-force; adjust the values to match your own Graph View settings.
-// Normalized from the vault's real .obsidian/graph.json settings:
-// centerStrength 0.448, repelStrength 12.29/20, linkStrength 1, linkDistance 30/500
-const FORCES = {
-  center:       0.32, // Zentrierkraft   — pull toward the centre
-  repel:        0.85, // Abstoßungskraft — node-to-node repulsion
-  link:         1.00, // Linkkraft       — attraction strength along links
-  linkDistance: 0.28, // Linkabstand     — desired link length (low = tight clusters)
-};
+// Force layout — Obsidian's Graph View "Kräfte" sliders, normalized to 0..1:
+// centerStrength and linkStrength are stored 0..1 already, repelStrength is
+// stored 0..20, linkDistance 30..500 px. Obsidian's engine is closed-source,
+// so the values are lerped onto d3-force parameters in runSimulation().
+const FORCES = GRAPH_CFG ? {
+  center:       GRAPH_CFG.centerStrength,            // Zentrierkraft   — pull toward the centre
+  repel:        GRAPH_CFG.repelStrength / 20,        // Abstoßungskraft — node-to-node repulsion
+  link:         GRAPH_CFG.linkStrength,              // Linkkraft       — attraction along links
+  linkDistance: (GRAPH_CFG.linkDistance - 30) / 470, // Linkabstand     — desired link length
+} : { center: 0.30, repel: 0.70, link: 1.00, linkDistance: 0.0213 }; // audited: 0.3 / 14 / 1 / 40
 
-// Mirrors .obsidian/graph.json: tag nodes and attachment nodes are shown too.
-const SHOW_TAGS        = true;
-const SHOW_ATTACHMENTS = true;
+// Graph View filter toggles and display multipliers from graph.json.
+const SHOW_TAGS        = GRAPH_CFG?.showTags        ?? true;
+const SHOW_ATTACHMENTS = GRAPH_CFG?.showAttachments ?? true;
+const NODE_SIZE_MULT   = GRAPH_CFG?.nodeSizeMultiplier ?? 1; // "Knotengröße" slider
+const LINE_SIZE_MULT   = GRAPH_CFG?.lineSizeMultiplier ?? 1; // "Kantenstärke" slider
+if (GRAPH_CFG?.search?.trim()) {
+  console.warn(`Warning: graph.json has an active search filter (${JSON.stringify(GRAPH_CFG.search.trim())}) — not implemented, rendering unfiltered.`);
+}
+
+// Obsidian's "Excluded files" (Settings → Files & links): invisible to the real
+// Graph View, so the scan must skip them too.
+const IGNORE_FILTERS = (APP_CFG?.userIgnoreFilters ?? [
+  'graphify-out/cache/', 'assets/', 'graphify-out/chunks/',
+  'archive\\GFN-Ausbildungsnachweis\\wochen', 'WhatsApp/',
+]).map(f => f.replace(/\\/g, '/').trim()).filter(Boolean);
 const ATTACH_EXT = /\.(png|jpe?g|gif|svg|webp|avif|bmp|pdf|mp[34]|m4a|flac|og[gv]|opus|wav|webm|mov|mkv|canvas|base|excalidraw)$/i;
 
 // ── 1. Collect all .md files (+ attachments) ─────────────────────────────────
 function collectNotes(dir) {
   const notes = [];
   const attachments = [];
+  const skipNames = new Set(['Obsidian-Graph', 'obsidian-graph-gif', 'node_modules']);
+  const ignored = rel => IGNORE_FILTERS.some(f => rel.startsWith(f) || (rel + '/').startsWith(f));
   function walk(d) {
     let entries;
     try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
-      if (e.name.startsWith('.') || e.name === 'Obsidian-Graph') continue;
+      if (e.name.startsWith('.') || skipNames.has(e.name)) continue;
       const p = path.join(d, e.name);
-      if (e.isDirectory()) walk(p);
+      const rel = path.relative(dir, p).split(path.sep).join('/');
+      if (ignored(rel)) continue;
+      if (e.isDirectory()) {
+        if (path.resolve(p) === __dirname) continue; // self-exclusion by path — survives renames
+        walk(p);
+      }
       else if (e.name.endsWith('.md')) notes.push(p);
       else if (ATTACH_EXT.test(e.name)) attachments.push(e.name);
     }
@@ -181,7 +213,7 @@ function buildGraph(parsed, attachments) {
     }
     if (SHOW_TAGS) {
       for (const t of nodes[i].tags || []) {
-        let j = nodeMap.get('#' + t);
+        let j = nodeMap.get(norm('#' + t)); // tags merge case-insensitively, like Obsidian
         if (j === undefined) j = addNode('#' + t, { name: '#' + t, links: [], tags: [], tagNode: true });
         addEdge(i, j);
       }
@@ -236,7 +268,7 @@ async function runSimulation(nodes, edges) {
   const centerStrength = lerp(0.005, 0.16, FORCES.center);   // Zentrierkraft  → forceX/Y
   const chargeStrength = -lerp(30, 450, FORCES.repel);       // Abstoßungskraft → charge
   const linkStrengthK  = lerp(0.3, 1.2, FORCES.link);        // Linkkraft → link-strength factor
-  const linkDistance   = lerp(15, 200, FORCES.linkDistance); // Linkabstand → link length
+  const linkDistance   = lerp(30, 500, FORCES.linkDistance); // Linkabstand → Obsidian's raw px range
 
   // d3's default link strength is 1/min(endpoint degrees); scale it by the slider.
   const linkStrength = l => {
@@ -269,36 +301,52 @@ async function runSimulation(nodes, edges) {
 
 // ── 5. Node radius — sqrt(degree), like the Digital Garden graph ─────────────
 function nodeRadius(node) {
-  return 0.7 + 0.55 * Math.sqrt(node.degree || 0);
+  return (0.7 + 0.55 * Math.sqrt(node.degree || 0)) * NODE_SIZE_MULT;
 }
 
 // ── 6. Node color by tags / name ──────────────────────────────────────────────
-// Color groups replicated from .obsidian/graph.json (same order — first match
-// wins, like Obsidian). Tag / attachment / unresolved use Obsidian's default
-// dark-theme node colors.
-const COLOR_GROUPS = [
-  ['täglicheNotiz',        '#fffaf0'],
-  ['netzwerk',             '#ff1493'],
-  ['GFN',                  '#00d9ff'],
-  ['informatik/code',      '#a747ff'],
-  ['sicherheit',           '#ff9e33'],
-  ['excalidraw',           '#49a5df'],
-  ['informatik/netzwerk',  '#ff47bc'],
-  ['informatik/datenbank', '#daff33'],
-  ['sicherheit/hardware',  '#33ffa8'],
+// Color groups come from graph.json (same order — first match wins, like
+// Obsidian); only tag: queries are supported, other query types are skipped
+// with a warning. Base palette = the vault theme's effective Graph View colors
+// (Vanilla AMOLED only overrides background and line; node/tag/attachment/
+// unresolved resolve to Obsidian's stock dark values).
+const NODE_COLOR       = '#b3b3b3';   // --graph-node
+const TAG_COLOR        = '#44cf6e';   // --graph-node-tag
+const ATTACH_COLOR     = '#e0de71';   // --graph-node-attachment
+const UNRESOLVED_COLOR = '#66666680'; // --graph-node-unresolved, drawn at 50 % alpha
+const EDGE_COLOR       = 'rgba(54, 54, 54, 0.4)'; // --graph-line #363636 — translucent so overlapping links build up density
+const DAILY_COLOR      = '#cbc5b9';
+
+function parseColorGroups(groups) {
+  const parsed = [];
+  for (const g of groups) {
+    const m = g.query.trim().match(/^tag:#?(\S+)$/);
+    if (m) parsed.push([m[1].toLowerCase(), '#' + g.color.rgb.toString(16).padStart(6, '0')]);
+    else console.warn(`Warning: color group query ${JSON.stringify(g.query)} is not a plain tag: query — skipped.`);
+  }
+  return parsed;
+}
+const COLOR_GROUPS = GRAPH_CFG?.colorGroups?.length ? parseColorGroups(GRAPH_CFG.colorGroups) : [
+  ['daily',      DAILY_COLOR],
+  ['informatik', '#a747ff'],
+  ['wirtschaft', '#ff9e33'],
+  ['excalidraw', '#49a5df'],
+  ['finanzen',   '#ff2d95'],
+  ['whatsapp',   '#00e676'],
 ];
 
 function nodeColor(node) {
-  if (node.tagNode)     return '#6bcf6e'; // tag nodes — green
-  if (node.attachment)  return '#e2e578'; // attachment files — pale yellow
-  if (node.unresolved)  return '#4b4b52'; // ghost node — Obsidian fades these out
+  if (node.tagNode)     return TAG_COLOR;
+  if (node.attachment)  return ATTACH_COLOR;
+  if (node.unresolved)  return UNRESOLVED_COLOR;
   for (const [prefix, color] of COLOR_GROUPS) {
     for (const tag of (node.tags || [])) {
-      if (tag === prefix || tag.startsWith(prefix + '/')) return color;
+      const t = tag.toLowerCase();
+      if (t === prefix || t.startsWith(prefix + '/')) return color;
     }
   }
-  if (/^\d{4}-\d{2}-\d{2}$/.test(node.name)) return '#fffaf0'; // daily without tag
-  return '#b8b8b8';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(node.name)) return DAILY_COLOR; // daily without tag
+  return NODE_COLOR;
 }
 
 // ── 7. Camera transform — fit the settled layout to the render canvas ────────
@@ -336,8 +384,8 @@ async function renderFrame(snapshot, nodes, edges, transform, frameIdx) {
   const py = i => snapshot[i][1] * scale + offY;
 
   // Edges — draw first (behind nodes)
-  ctx.strokeStyle = '#3a3a3a';
-  ctx.lineWidth   = 0.55 * DRAW_SCALE;
+  ctx.strokeStyle = EDGE_COLOR;
+  ctx.lineWidth   = 0.55 * DRAW_SCALE * LINE_SIZE_MULT;
   for (const [i, j] of edges) {
     ctx.beginPath();
     ctx.moveTo(px(i), py(i));
@@ -423,12 +471,17 @@ async function main() {
 
   // Supersampled frames are downscaled here with the lanczos filter — this is
   // what produces smooth, anti-aliased edges in the final GIF/WebP.
-  const gifScale  = `scale=${GIF_W}:${GIF_H}:flags=lanczos`;
+  const gifScale  = `scale=${GIF_W}:-2:flags=lanczos`; // -2 keeps the aspect exact (no squeeze)
   const webpScale = `scale=${W}:${H}:flags=lanczos`;
+  const webpEnc   = WEBP_LOSSLESS
+    ? '-lossless 1 -quality 100 -compression_level 6'
+    : '-lossless 0 -quality 90 -preset drawing -compression_level 6';
 
+  // bayer dither is temporally stable — floyd_steinberg re-dithers every frame,
+  // which shimmers on the long settled tail of the loop.
   execSync(`"${FFMPEG}" -y -framerate ${FPS} -i "${framePattern}" -vf "${gifScale},palettegen=max_colors=256:stats_mode=diff" "${palette}"`, { stdio: 'inherit' });
-  execSync(`"${FFMPEG}" -y -framerate ${FPS} -i "${framePattern}" -i "${palette}" -lavfi "${gifScale}[s];[s][1:v]paletteuse=dither=floyd_steinberg" -loop 0 "${gifOut}"`, { stdio: 'inherit' });
-  execSync(`"${FFMPEG}" -y -framerate ${FPS} -i "${framePattern}" -vf "${webpScale}" -vcodec libwebp -lossless 0 -compression_level 6 -quality 80 -loop 0 -an "${webpOut}"`, { stdio: 'inherit' });
+  execSync(`"${FFMPEG}" -y -framerate ${FPS} -i "${framePattern}" -i "${palette}" -lavfi "${gifScale}[s];[s][1:v]paletteuse=dither=bayer:bayer_scale=5" -loop 0 "${gifOut}"`, { stdio: 'inherit' });
+  execSync(`"${FFMPEG}" -y -framerate ${FPS} -i "${framePattern}" -vf "${webpScale}" -vcodec libwebp ${webpEnc} -loop 0 -an "${webpOut}"`, { stdio: 'inherit' });
 
   const gifSize  = (fs.statSync(gifOut).size  / 1024 / 1024).toFixed(1);
   const webpSize = (fs.statSync(webpOut).size / 1024 / 1024).toFixed(1);
