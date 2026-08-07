@@ -4,3 +4,4 @@ public/
 *.png
 .claude/
 GRAPH-FIDELITY-REPORT.md
+plugin/main.js

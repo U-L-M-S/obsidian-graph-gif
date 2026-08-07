@@ -4,7 +4,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-Node.js tool that renders an animated, force-directed graph of an Obsidian vault (like Obsidian's built-in Graph View) as a looping GIF + WebP — no browser, no screen recording. `generate-graph.js` is the entire tool; everything else is packaging (Docker serving) or an alternative input path (`convert.sh`).
+Renders an animated, force-directed graph of an Obsidian vault (like Obsidian's built-in Graph View) as a looping GIF + WebP. Two implementations share the same design:
+
+- **CLI** — `generate-graph.js` (vault scan → d3-force → pureimage frames → ffmpeg). Everything else at the root is packaging (Docker serving) or an alternative input path (`convert.sh`).
+- **Obsidian plugin** — `plugin/` (TypeScript, esbuild → `plugin/main.js`). Same pipeline, but graph data comes from Obsidian's metadata cache (`resolvedLinks`/`unresolvedLinks`, `getAllTags`), colors are probed from the live theme's `.graph-view.color-*` classes, frames are drawn on a Chromium canvas, and encoding is ffmpeg-free: canvas WebP frames muxed by `plugin/src/webp.ts` (hand-written RIFF/ANMF muxer — kept dependency-free deliberately; the obvious npm alternative node-webpmux is LGPL) plus `gifenc` for GIF. `cd plugin && npm run build`; test by copying `main.js` + `manifest.json` into a vault's `.obsidian/plugins/animated-graph-export/`. Keep `plugin/` free of any personal vault data — it is meant for community-plugin submission.
 
 ## Commands
 

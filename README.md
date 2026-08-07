@@ -2,7 +2,10 @@
 
 Generate an animated graph of your Obsidian vault — a force-directed *knowledge graph* like Obsidian's built-in Graph View — as a looping **GIF** and **WebP**, ready to embed in a GitHub README, digital garden, or portfolio.
 
-No screen recording, no browser. A single Node.js script scans your vault, builds the link graph, runs a physics simulation, and renders the animation.
+Two ways to use it:
+
+- **[Obsidian plugin](plugin/)** — render from inside Obsidian, no external tools at all. Uses your live theme colors and Obsidian's own link index. *(new, working toward community-plugin submission)*
+- **Standalone CLI** (this page) — a single Node.js script + ffmpeg, no Obsidian required. Scans your vault, builds the link graph, runs a physics simulation, and renders the animation.
 
 <img src="https://obsidian.uinclis.de/graph.webp?v=2026-08-07" alt="Obsidian graph animation" width="800">
 
